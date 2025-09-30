@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <title>Random Wire Calculator [VK3PGO]</title>
-    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+    <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
     <style>
         body {
             font-family: Arial, sans-serif;
@@ -107,9 +107,10 @@
         <tr>
             <th onclick="sortTable(0)">#</th>
             <th onclick="sortTable(1)">Rank</th>
-            <th onclick="sortTable(0)">Length (m)</th>
-            <th onclick="sortTable(0)">Length (ft in)</th>
-            <th onclick="sortTable(4)" style="text-align: left;">Notes</th>
+            <th onclick="sortTable(2)">Length (m)</th>
+            <th onclick="sortTable(3)">Score</th>
+            <th onclick="sortTable(4)">Length (ft in)</th>
+            <th onclick="sortTable(5)" style="text-align: left;">Notes</th>
         </tr>
     </thead>
     <tbody></tbody>
@@ -141,6 +142,8 @@
 
 <script>
 const speedOfLight = 299792458;
+const metersPerFoot = 0.3048;
+const feetPerMeter = 1 / metersPerFoot;
 
 // https://www.balundesigns.com/content/Wire%20Lengths%20for%204%20and%209-1%20ununs.pdf [date?] found via https://youtu.be/xfqlun3bdI0?t=86 [2017] "53 59 72 88.5 98.5 124.5 135 146 162 175"
 
@@ -210,12 +213,18 @@ for (const p in presets) {
     presets[p].count = presets[p].feet.split(' ').filter(num => num).length;
 }
 
+const recommendedLengthsMeters = Array.from(new Set(Object.values(presets)
+    .flatMap(preset => (preset.feet || '')
+        .split(' ')
+        .filter(num => num)
+        .map(ft => parseFloat(ft) * metersPerFoot)
+        .filter(length => Number.isFinite(length))
+    ))).sort((a, b) => a - b);
+
 
 var preset = presets['VE3EED'];
 
 const maxDisplayFreq = 1.6; // gets vf applied to it
-const metersPerFoot = 0.3048;
-const feetPerMeter = 1 / metersPerFoot;
 const vfc = 1.0; // no velocity factor; constant vf for display; for when vf not needed or already calculated
 
 const frequencyRanges = {
@@ -230,6 +239,20 @@ const frequencyRanges = {
     "12m": [24.89, 24.99],
     "10m": [28.0, 29.7],
     "6m": [50.0, 54.0]
+};
+
+const bandPriorityWeights = {
+    "160m": 5.0,
+    "80m": 4.4,
+    "60m": 4.0,
+    "40m": 3.6,
+    "30m": 3.2,
+    "20m": 2.8,
+    "17m": 2.5,
+    "15m": 2.3,
+    "12m": 2.1,
+    "10m": 2.0,
+    "6m": 1.0
 };
 
 const allBands = Object.keys(frequencyRanges);
@@ -689,11 +712,133 @@ function MinBandText(length, vf, selectedBands, conflicts) {
 function formatBands(bandDetails, count) {
     //0: Object { band: "60m", text: "60m 0.25λ", value: 0.25, … }
     return bandDetails ? bandDetails.map(([band, b]) => {
-        console.log('band: ', b);
-
         const span = `<span ${b.conflict ? `title="${b.conflictText}"` : `title="For ${band} ${b.waveLengthText}"`}>${band}${b.conflict ? `*` : ``}</span>`;
         return span;
     }).join(', ') + ((bandDetails.length > count && count != -1) ? ', ...' : '') : '';
+}
+
+function calculateCoverageStats(length, selectedBands, vf) {
+    const coveredBands = [];
+    let coverageWeight = 0;
+    let bestLowBandWeight = 0;
+    let lowestFreq = Infinity;
+    let highestFreq = 0;
+
+    for (const [band, [startFreq, endFreq]] of selectedBands) {
+        const minElectricalWavelength = calculateWavelength(endFreq, vf);
+        if (length >= minElectricalWavelength / 4) {
+            coveredBands.push(band);
+            const weight = bandPriorityWeights[band] || 1.6;
+            coverageWeight += weight;
+            if (weight > bestLowBandWeight) {
+                bestLowBandWeight = weight;
+            }
+            lowestFreq = Math.min(lowestFreq, endFreq);
+            highestFreq = Math.max(highestFreq, startFreq);
+        }
+    }
+
+    const coverageCount = coveredBands.length;
+    const frequencySpan = coverageCount > 1 ? Math.max(0, highestFreq - lowestFreq) : 0;
+    const spanScore = frequencySpan > 0 ? Math.log10(1 + frequencySpan) * 2 : 0;
+
+    return {
+        coveredBands,
+        coverageCount,
+        coverageWeight,
+        bestLowBandWeight,
+        spanScore
+    };
+}
+
+function computeRecommendedBonus(length) {
+    if (!recommendedLengthsMeters.length) {
+        return 0;
+    }
+    let closestDiff = Infinity;
+    for (const recommended of recommendedLengthsMeters) {
+        const diff = Math.abs(recommended - length);
+        if (diff < closestDiff) {
+            closestDiff = diff;
+        }
+        if (closestDiff < 0.01) {
+            break;
+        }
+    }
+    if (closestDiff <= 0.15) return 3.0;
+    if (closestDiff <= 0.3) return 2.0;
+    if (closestDiff <= 0.6) return 1.0;
+    if (closestDiff <= 1.0) return 0.5;
+    return 0;
+}
+
+function computePracticalityPenalty(length, context) {
+    let penalty = 0;
+    const maxAllowed = Number.isFinite(context.maxWireLen) ? context.maxWireLen : Number.POSITIVE_INFINITY;
+    if (length > 80) {
+        penalty += (length - 80) * 0.06;
+    }
+    if (length > 120) {
+        penalty += (length - 120) * 0.04;
+    }
+    if (length < 6) {
+        penalty += (6 - length) * 1.5;
+    }
+    if (length > maxAllowed - 0.25) {
+        penalty += 2;
+    }
+    return penalty;
+}
+
+function scoreCandidateLength(length, bandwidth, coverageStats, conflicts, context) {
+    const { totalRange, minWireLen, maxWireLen } = context;
+    const minBound = Number.isFinite(minWireLen) ? minWireLen : length;
+    const maxBound = Number.isFinite(maxWireLen) ? maxWireLen : length;
+    const normalizedBandwidth = totalRange > 0 ? Math.min(1, bandwidth / totalRange) : 0;
+    const recommendedBonus = computeRecommendedBonus(length);
+    const practicalityPenalty = computePracticalityPenalty(length, context);
+    const distanceToMin = Math.max(0, length - minBound);
+    const distanceToMax = Math.max(0, maxBound - length);
+    const edgeDistance = Math.min(distanceToMin, distanceToMax);
+    const idealEdgeBuffer = Math.max(0.5, totalRange > 0 ? totalRange * 0.02 : 0.5);
+    const edgePenalty = edgeDistance < idealEdgeBuffer ? (idealEdgeBuffer - edgeDistance) * 1.2 : 0;
+
+    let conflictPenalty = 0;
+    conflicts.forEach(conflict => {
+        conflictPenalty += conflict.penalty;
+        if (conflict.type === 'fraction' && conflict.value <= 0.5) {
+            conflictPenalty += 1.5;
+        } else if (conflict.type === 'whole') {
+            conflictPenalty += 1.0;
+        }
+    });
+
+    let score = 0;
+    score += coverageStats.coverageWeight * 3.2;
+    score += coverageStats.coverageCount * 2.8;
+    score += coverageStats.bestLowBandWeight * 1.5;
+    score += coverageStats.spanScore * 2.5;
+    if (coverageStats.coverageCount === 0) {
+        score -= 25;
+    }
+    score += normalizedBandwidth * 6;
+    score += recommendedBonus;
+    score -= practicalityPenalty;
+    score -= edgePenalty;
+    score -= conflictPenalty;
+
+    return {
+        score,
+        breakdown: {
+            coverageWeight: coverageStats.coverageWeight,
+            coverageCount: coverageStats.coverageCount,
+            normalizedBandwidth,
+            recommendedBonus,
+            practicalityPenalty,
+            edgePenalty,
+            conflictPenalty
+        }
+    };
 }
 
 function calculate() {
@@ -751,32 +896,60 @@ function calculate() {
         //var presetChoice = document.getElementById('preset').value;
         //var preset = presets[presetChoice].feet;
         const presetLensFt = preset.feet.split(' ').filter(num => num);
-        
-        const scoredPresetLens = presetLensFt.map((ft, index) => {
-            const length = Number(ft) * metersPerFoot;
+        const presetLengthsMeters = presetLensFt
+            .map(value => Number(value) * metersPerFoot)
+            .filter(length => Number.isFinite(length));
+        const presetContext = (() => {
+            if (!presetLengthsMeters.length) {
+                return { totalRange: 1, minWireLen: 0, maxWireLen: 0 };
+            }
+            const minPreset = Math.min(...presetLengthsMeters);
+            const maxPreset = Math.max(...presetLengthsMeters);
+            return {
+                totalRange: Math.max(maxPreset - minPreset, 1e-6),
+                minWireLen: minPreset,
+                maxWireLen: maxPreset
+            };
+        })();
+
+        const scoredPresetLens = presetLengthsMeters.map((length, index) => {
             const conflicts = findConflicts(length, selectedBands, factors, vf);
+            const coverageStats = calculateCoverageStats(length, selectedBands, vf);
+            const { score } = scoreCandidateLength(length, 0, coverageStats, conflicts, presetContext);
             const minBand = MinBand(length, vf);
             const minBandText = MinBandText(length, vf, selectedBands, conflicts);
-            let score = 0;
-            conflicts.forEach(conflict => {
-                score -= conflict.penalty;
-            });
-            return { length, conflicts, score, minBand, minBandText, originalIndex: index + 1, ft };
+            return {
+                length,
+                conflicts,
+                score,
+                minBand,
+                minBandText,
+                coverageStats,
+                originalIndex: index + 1,
+                ft: presetLensFt[index] || length.toFixed(1)
+            };
         });
 
         scoredPresetLens.sort((a, b) => b.score - a.score);
 
         const results = scoredPresetLens.map((result, index) => {
             const length = result.length;
+            const coverageCount = result.coverageStats.coverageCount;
+            const conflictsText = result.conflicts.map(o => o.text).join(', ');
             return {
-                pos: result.originalIndex, // lengthToPosMap[result.mid],
+                pos: result.originalIndex,
                 rank: index + 1,
                 length: `${length.toFixed(3)} m`,
                 size: `${result.ft} ft`,
-                conflictsText: result.conflicts.map(o => o.text).join(', '),
+                conflictsText,
+                conflicts: conflictsText,
+                conflictDetails: result.conflicts,
                 minBand: result.minBand,
                 minBandText: result.minBandText,
                 score: result.score,
+                scoreDisplay: result.score.toFixed(2),
+                coverageCount,
+                coverageStats: result.coverageStats,
                 originalIndex: result.originalIndex
             };
         });
@@ -786,15 +959,15 @@ function calculate() {
         const tableBody = document.getElementById('resultsTable').querySelector('tbody');
         tableBody.innerHTML = '';
         results.forEach((result) => {
-            //todo: create hovertext to explain min band
-            
+            const coverageLabel = result.coverageCount === 1 ? 'band' : 'bands';
             const row = document.createElement('tr');
             row.innerHTML = `
                 <td>${result.pos}</td>
                 <td>${result.rank}</td>
                 <td>${result.length}</td>
+                <td>${result.scoreDisplay}</td>
                 <td>${result.size}</td>
-                <td style="text-align: left;">Usable bands: ${result.minBandText} ${result.conflictsText.length ? '<br>Intersects: ' + result.conflictsText : ''}</td>
+                <td style="text-align: left;">${result.coverageCount ? `Covers ${result.coverageCount} ${coverageLabel}: ${result.minBandText}` : 'No selected bands meet quarter-wave minimum'}${result.conflictsText.length ? '<br>Intersects: ' + result.conflictsText : ''}</td>
             `;
             tableBody.appendChild(row);
         });
@@ -815,10 +988,10 @@ function calculate() {
 
         const avoidList = Array.from(avoidSet).sort((a, b) => a - b);
 
-        let candidateSegments = [];
+        const candidatePoints = [];
 
         if (Math.abs(maxWireLen - minWireLen) < 1e-9) {
-            candidateSegments.push({ mid: minWireLen, bandwidth: 0 });
+            candidatePoints.push({ length: minWireLen, bandwidth: 0, segmentIndex: 0, isMid: true });
         } else {
             const relevantAvoid = avoidList.filter(length => length > minWireLen && length < maxWireLen);
             const boundaries = [minWireLen, ...relevantAvoid, maxWireLen];
@@ -827,32 +1000,49 @@ function calculate() {
                 const start = boundaries[i];
                 const end = boundaries[i + 1];
                 if (end <= start) continue;
-                const midPoint = (start + end) / 2;
                 const bandwidth = end - start;
-                candidateSegments.push({ mid: midPoint, bandwidth });
+                const midPoint = (start + end) / 2;
+                candidatePoints.push({ length: midPoint, bandwidth, segmentIndex: i, isMid: true });
+
+                const samples = Math.min(5, Math.max(1, Math.ceil(bandwidth / 5)));
+                for (let s = 1; s <= samples; s++) {
+                    const fraction = s / (samples + 1);
+                    const samplePoint = start + fraction * bandwidth;
+                    if (Math.abs(samplePoint - midPoint) < 1e-6) {
+                        continue;
+                    }
+                    candidatePoints.push({ length: samplePoint, bandwidth, segmentIndex: i, isMid: false });
+                }
             }
 
-            if (!candidateSegments.length) {
-                candidateSegments.push({ mid: minWireLen, bandwidth: 0 });
+            if (!candidatePoints.length) {
+                candidatePoints.push({ length: minWireLen, bandwidth: 0, segmentIndex: 0, isMid: true });
             }
         }
 
-        const scoredMidPoints = candidateSegments.map(({ mid, bandwidth }, index) => {
-            const baseScore = bandwidth > 0 ? bandwidth / mid : 0;
-            let score = baseScore;
-            const conflicts = findConflicts(mid, selectedBands, factors, vf);
-            const debugInfo = [];
-            debugInfo.push({ score });
-            conflicts.forEach(conflict => {
-                score -= conflict.penalty;
-                debugInfo.push({ conflict });
-            });
-            console.log(`Midpoint: ${mid.toFixed(3)} m, Score: ${score.toFixed(2)}, Debug Info:`, debugInfo);
-            return { mid, bandwidth, score, conflicts, originalIndex: index + 1 };
+        const scoringContext = {
+            totalRange: Math.max(maxWireLen - minWireLen, 1e-6),
+            minWireLen,
+            maxWireLen
+        };
+
+        const scoredCandidates = candidatePoints.map((candidate, index) => {
+            const length = candidate.length;
+            const conflicts = findConflicts(length, selectedBands, factors, vf);
+            const coverageStats = calculateCoverageStats(length, selectedBands, vf);
+            const { score } = scoreCandidateLength(length, candidate.bandwidth, coverageStats, conflicts, scoringContext);
+            return {
+                mid: length,
+                bandwidth: candidate.bandwidth,
+                score,
+                conflicts,
+                coverageStats,
+                originalIndex: index + 1
+            };
         });
 
-        scoredMidPoints.sort((a, b) => b.score - a.score);
-        const topResults = scoredMidPoints.slice(0, numResults);
+        scoredCandidates.sort((a, b) => b.score - a.score);
+        const topResults = scoredCandidates.slice(0, numResults);
 
         // Create a mapping of the sorted lengths to their position (pos)
         const lengthSortedResults = [...topResults].sort((a, b) => a.mid - b.mid);
@@ -861,24 +1051,32 @@ function calculate() {
             return acc;
         }, {});
 
-        const results = topResults.map((result, index) => {
-            const length = result.mid;
+        const results = topResults.map((candidate, index) => {
+            const length = candidate.mid;
             const minBand = MinBand(length, vf);
-            const conflicts = findConflicts(length, selectedBands, factors, vf);
+            const conflicts = candidate.conflicts;
             const minBandText = MinBandText(length, vf, selectedBands, conflicts);
+            const coverageStats = candidate.coverageStats;
             const totalFeet = length * feetPerMeter;
             const feet = Math.floor(totalFeet);
             const inches = Math.floor((totalFeet - feet) * 12);
+            const coverageCount = coverageStats.coverageCount;
             return {
-                pos: lengthToPosMap[result.mid],
+                pos: lengthToPosMap[candidate.mid],
                 rank: index + 1,
                 length: `${length.toFixed(3)} m`,
+                rawLength: length,
                 size: `${feet} ft ${inches} in`,
                 minBand,
                 minBandText,
                 conflictsText: conflicts.map(o => o.text).join(', '),
-                score: result.score.toFixed(2),
-                originalIndex: result.originalIndex
+                conflicts: conflicts.map(o => o.text).join(', '),
+                conflictDetails: conflicts,
+                score: candidate.score,
+                scoreDisplay: candidate.score.toFixed(2),
+                coverageCount,
+                coverageStats,
+                originalIndex: candidate.originalIndex
             };
         });
 
@@ -887,13 +1085,15 @@ function calculate() {
         const tableBody = document.getElementById('resultsTable').querySelector('tbody');
         tableBody.innerHTML = '';
         results.forEach((result) => {
+            const coverageLabel = result.coverageCount === 1 ? 'band' : 'bands';
             const row = document.createElement('tr');
             row.innerHTML = `
                 <td>${result.pos}</td>
                 <td>${result.rank}</td>
                 <td>${result.length}</td>
+                <td>${result.scoreDisplay}</td>
                 <td>${result.size}</td>
-                <td style="text-align: left;">Usable bands: ${result.minBandText} ${result.conflictsText.length ? '<br>Intersects: ' + result.conflictsText : ''}</td>
+                <td style="text-align: left;">${result.coverageCount ? `Covers ${result.coverageCount} ${coverageLabel}: ${result.minBandText}` : 'No selected bands meet quarter-wave minimum'}${result.conflictsText.length ? '<br>Intersects: ' + result.conflictsText : ''}</td>
             `;
             tableBody.appendChild(row);
         });
@@ -951,13 +1151,15 @@ function plotResults(selectedBands, results, vf, logarithmic, ve3eedMode) {
         const freq = calculateFrequency(parseFloat(result.length), vf);
         const xValue = currentUnit === 'meters' ?  electricalLength : freq;
         //const labelText = ve3eedMode ? `#${result.pos}: ${result.length} (${result.size})` : `#${result.pos}: ${result.length} (${result.size}) Rank:${result.rank}`;
-        var intersects = '';
-        if (result.conflicts) intersects = `<br><br><b>Intersects:</b><br> ${result.conflicts}`;
+        const hasConflicts = Array.isArray(result.conflictDetails) ? result.conflictDetails.length > 0 : Boolean(result.conflicts);
+        const conflictsText = result.conflicts || '';
+        const intersects = hasConflicts ? `<br><br><b>Intersects:</b><br> ${conflictsText}` : '';
         const nameText = `Wire #${result.pos}`;
-        const labelText = `Wire #${result.pos} <br><br><b>Physical:</b><br>${result.length}<br>${result.size}<br><br><b>Electrical:</b><br>${freq.toFixed(2)} MHz<br><i>λ=${electricalLength.toFixed(3)} m</i> ${intersects}`;
+        const scoreLine = result.scoreDisplay ? `<br>Score: ${result.scoreDisplay}` : '';
+        const labelText = `Wire #${result.pos} <br><br><b>Physical:</b><br>${result.length}<br>${result.size}${scoreLine}<br><br><b>Electrical:</b><br>${freq.toFixed(2)} MHz<br><i>λ=${electricalLength.toFixed(3)} m</i> ${intersects}`;
         //const col = ve3eedMode ? '#AD32AD' : '#22AD22';
-        const col = result.conflicts ? '#aaaaaa' : '#22AD22';
-        const symbol = result.conflicts ? 'circle-open' : 'circle-closed';
+        const col = hasConflicts ? '#aaaaaa' : '#22AD22';
+        const symbol = hasConflicts ? 'circle-open' : 'circle-closed';
 
         return [
             {
@@ -1009,7 +1211,6 @@ function plotResults(selectedBands, results, vf, logarithmic, ve3eedMode) {
         xrangeA = [Math.log10(xrangeA[0]), Math.log10(xrangeA[1])];
         xrangeB = [Math.log10(xrangeB[0]), Math.log10(xrangeB[1])];        
     }
-    console.log({xrangeA, xrangeB});
     const dummyTrace = {
         x: [xrangeB[0], xrangeB[1]],  // Example data range
         y: [selectedBands.length + 1, selectedBands.length + 1],  // Example position
@@ -1065,8 +1266,20 @@ function sortTable(columnIndex) {
     const sortedRows = rows.sort((a, b) => {
         const cellA = a.cells[columnIndex].innerText;
         const cellB = b.cells[columnIndex].innerText;
-        if (columnIndex === 0 || columnIndex === 1 || columnIndex === 2) {  // Numeric columns
+        if (columnIndex === 0 || columnIndex === 1 || columnIndex === 2 || columnIndex === 3) {  // Numeric columns
             return parseFloat(cellA) - parseFloat(cellB);
+        }
+        if (columnIndex === 4) {
+            const parseFeetInches = (value) => {
+                const match = value.match(/(-?\d+)[^\d]+(\d+)?/);
+                if (!match) {
+                    return Number.POSITIVE_INFINITY;
+                }
+                const feet = parseFloat(match[1]);
+                const inches = match[2] ? parseFloat(match[2]) : 0;
+                return feet + inches / 12;
+            };
+            return parseFeetInches(cellA) - parseFeetInches(cellB);
         }
         return cellA.localeCompare(cellB);
     });
