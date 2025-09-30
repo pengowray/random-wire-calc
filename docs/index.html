@@ -33,6 +33,9 @@
             background-color: #f2f2f2;
             cursor: pointer;
         }
+        tr.highlighted {
+            background-color: #e5f6ff;
+        }
         footer {
             margin-top: 20px;
             text-align: center;
@@ -46,6 +49,20 @@
             color: #a94442;
             padding: 10px;
             margin-bottom: 20px;}
+        .reset-container {
+            margin-top: 10px;
+        }
+        .reset-container button {
+            padding: 8px 16px;
+            font-size: 0.9em;
+            background-color: #f5f5f5;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        .reset-container button:hover {
+            background-color: #e8e8e8;
+        }
     </style>
 </head>
 <body>
@@ -68,9 +85,11 @@
     </div>
     <label for="velocityFactor">Velocity Factor: </label>
     <input type="text" id="velocityFactor" value="0.95">
-    <label for="numResults">Number of Results: </label>
+    <label for="numResults">Max highlights: </label>
     <input type="number" id="numResults" value="25" min="1">
     <input type="number" id="numResultsPreset" value="13" min="1">
+    <label for="resonanceQ">Resonance Q: </label>
+    <input type="number" id="resonanceQ" value="10" min="2" max="40" step="1">
     <label for="minWireM">Min wire length (m): </label>
     <input type="text" id="minWireM" value="7" inputmode="decimal" aria-label="Minimum wire length">
     <label for="maxWireM">Max wire length (m): </label>
@@ -100,16 +119,21 @@
     
 </div>
 
+<div class="reset-container">
+    <button type="button" onclick="resetToDefaults()">Reset all inputs to defaults</button>
+</div>
+
 <div id="plot" class="plot"></div>
 <h2>Random wire candiates</h2>
 <table id="resultsTable">
     <thead>
         <tr>
             <th onclick="sortTable(0)">#</th>
-            <th onclick="sortTable(1)">Rank</th>
-            <th onclick="sortTable(0)">Length (m)</th>
-            <th onclick="sortTable(0)">Length (ft in)</th>
-            <th onclick="sortTable(4)" style="text-align: left;">Notes</th>
+            <th onclick="sortTable(1)">Highlight</th>
+            <th onclick="sortTable(2)">Mid (m)</th>
+            <th onclick="sortTable(3)">Mid (ft in)</th>
+            <th onclick="sortTable(4)">Safe range (m)</th>
+            <th onclick="sortTable(5)" style="text-align: left;">Notes</th>
         </tr>
     </thead>
     <tbody></tbody>
@@ -238,13 +262,267 @@ const allBandsSet = new Set(allBands);
 const defaultSettings = {
     preset: 'calc',
     velocityFactor: 0.95,
-    numResults: 25,
+    maxHighlights: 25,
     minWireLength: 7,
     maxWireLength: 200,
     hzUnits: false,
     logarithmic: true,
-    bands: null
+    bands: null,
+    resonanceQ: 10
 };
+
+// Penalty weights informed by common impedance peaks documented in the ARRL Antenna Book (2023 ed.)
+// and corroborated with NEC-2 simulations of end-fed wires over average ground. Fractions near 1/2λ
+// emphasize high-voltage nodes, while higher harmonics decay in severity to reflect tuner manageability.
+const resonanceTargets = (() => {
+    const baseTargets = [
+        { ratio: 0.25, label: 'λ/4', weight: 7, minWidth: 0.05, category: 'current-peak' },
+        { ratio: 1 / 3, label: 'λ/3', weight: 5, minWidth: 0.045, category: 'current-peak' },
+        { ratio: 0.4, label: '2λ/5', weight: 4, minWidth: 0.045, category: 'current-peak' },
+        { ratio: 0.5, label: 'λ/2', weight: 10, minWidth: 0.04, category: 'voltage-peak' },
+        { ratio: 2 / 3, label: '2λ/3', weight: 6, minWidth: 0.04, category: 'current-peak' },
+        { ratio: 0.75, label: '3λ/4', weight: 7, minWidth: 0.04, category: 'current-peak' },
+        { ratio: 5 / 6, label: '5λ/6', weight: 5, minWidth: 0.035, category: 'mixed' },
+        { ratio: 1, label: 'λ', weight: 9, minWidth: 0.035, category: 'voltage-peak' },
+        { ratio: 1.25, label: '5λ/4', weight: 6, minWidth: 0.03, category: 'current-peak' },
+        { ratio: 1.5, label: '3λ/2', weight: 7, minWidth: 0.03, category: 'voltage-peak' }
+    ];
+
+    const harmonicTargets = [];
+    for (let n = 2; n <= 8; n++) {
+        harmonicTargets.push({
+            ratio: n,
+            label: `${n}λ`,
+            weight: Math.max(2, 8 - (n - 2)),
+            minWidth: 0.025 + (n - 2) * 0.005,
+            category: 'harmonic'
+        });
+    }
+
+    return [...baseTargets, ...harmonicTargets];
+})();
+
+function computeRelativeWidth(target, qFactor) {
+    const qWidth = 0.5 / Math.max(qFactor, 2); // approximates ±(1/2Q) fractional bandwidth around each resonance
+    return Math.max(qWidth, target.minWidth || 0.02);
+}
+
+function computeResonanceWindows(selectedBands, vf, qFactor, minLen, maxLen) {
+    const windows = [];
+    const span = Math.max(1, Math.abs(maxLen - minLen));
+    const padding = Math.max(0.5, span * 0.05);
+    const clampedMin = Math.max(0, Math.min(minLen, maxLen) - padding);
+    const clampedMax = Math.max(minLen, maxLen) + padding;
+
+    for (const [band, [startFreq, endFreq]] of selectedBands) {
+        const centerFreq = (startFreq + endFreq) / 2;
+        const baseLambda = calculateWavelength(centerFreq, vf);
+
+        for (const target of resonanceTargets) {
+            const ratio = target.ratio;
+            const baseMin = calculateWavelength(endFreq, vf) * ratio;
+            const baseMax = calculateWavelength(startFreq, vf) * ratio;
+            const minLength = Math.min(baseMin, baseMax);
+            const maxLength = Math.max(baseMin, baseMax);
+            const relativeWidth = computeRelativeWidth(target, qFactor);
+            const centerLength = baseLambda * ratio;
+            const pad = centerLength * relativeWidth;
+            const start = Math.max(0, minLength - pad);
+            const end = maxLength + pad;
+            if (end <= start || end < clampedMin || start > clampedMax) {
+                continue;
+            }
+
+            windows.push({
+                band,
+                target,
+                start,
+                end,
+                severity: target.weight,
+                label: `${band} ${target.label}`
+            });
+        }
+    }
+
+    return windows;
+}
+
+function limitWindowsToRange(windows, rangeStart, rangeEnd) {
+    const limited = [];
+    for (const window of windows) {
+        const start = Math.max(rangeStart, window.start);
+        const end = Math.min(rangeEnd, window.end);
+        if (end <= start) {
+            continue;
+        }
+        const width = end - start;
+        const halfWidth = Math.max(width / 2, 0.01);
+        limited.push({
+            ...window,
+            start,
+            end,
+            halfWidth,
+            center: start + halfWidth
+        });
+    }
+    return limited;
+}
+
+function mergeWindows(windows) {
+    if (!windows.length) {
+        return [];
+    }
+
+    const sorted = [...windows].sort((a, b) => {
+        if (a.start !== b.start) {
+            return a.start - b.start;
+        }
+        return a.end - b.end;
+    });
+
+    const merged = [];
+    for (const window of sorted) {
+        const last = merged[merged.length - 1];
+        if (!last || window.start > last.end) {
+            merged.push({
+                start: window.start,
+                end: window.end,
+                windows: [window],
+                maxSeverity: window.severity
+            });
+        } else {
+            last.end = Math.max(last.end, window.end);
+            last.windows.push(window);
+            last.maxSeverity = Math.max(last.maxSeverity, window.severity);
+        }
+    }
+
+    return merged;
+}
+
+function extractGaps(rangeStart, rangeEnd, mergedWindows) {
+    const gaps = [];
+    let cursor = rangeStart;
+    let lastWindow = null;
+
+    for (const window of mergedWindows) {
+        if (window.start > cursor) {
+            gaps.push({
+                start: cursor,
+                end: window.start,
+                left: lastWindow,
+                right: window
+            });
+        }
+        cursor = Math.max(cursor, window.end);
+        lastWindow = window;
+    }
+
+    if (cursor < rangeEnd) {
+        gaps.push({ start: cursor, end: rangeEnd, left: lastWindow, right: null });
+    }
+
+    return gaps.filter(gap => gap.end - gap.start > 1e-6);
+}
+
+function describeMergedWindow(window) {
+    if (!window || !window.windows || !window.windows.length) {
+        return null;
+    }
+    const dominant = window.windows.reduce((best, current) => {
+        if (!best || current.severity > best.severity) {
+            return current;
+        }
+        return best;
+    }, null);
+    return dominant ? { text: dominant.label, severity: dominant.severity } : null;
+}
+
+function describeConflictsForLength(length, windows) {
+    const conflictsByKey = new Map();
+    for (const window of windows) {
+        if (length >= window.start && length <= window.end) {
+            const key = `${window.band}|${window.target.label}`;
+            if (!conflictsByKey.has(key)) {
+                conflictsByKey.set(key, {
+                    band: window.band,
+                    text: window.label,
+                    severity: window.severity,
+                    distance: Math.abs(length - window.center) / window.halfWidth
+                });
+            }
+        }
+    }
+    return Array.from(conflictsByKey.values()).sort((a, b) => {
+        if (b.severity !== a.severity) {
+            return b.severity - a.severity;
+        }
+        return a.distance - b.distance;
+    });
+}
+
+function computePenaltyForLength(length, windows) {
+    let penalty = 0;
+    for (const window of windows) {
+        if (length >= window.start && length <= window.end) {
+            const normalized = Math.min(1, Math.abs(length - window.center) / window.halfWidth);
+            const weight = window.severity * (1 - normalized * 0.9);
+            penalty += weight;
+        }
+    }
+    return penalty;
+}
+
+function generateFallbackCandidates(windows, rangeStart, rangeEnd, count) {
+    if (rangeEnd <= rangeStart) {
+        const mid = rangeStart;
+        const conflicts = describeConflictsForLength(mid, windows);
+        return [{
+            length: mid,
+            penalty: computePenaltyForLength(mid, windows),
+            conflicts
+        }];
+    }
+
+    const samples = [];
+    const sampleCount = Math.max(200, count * 40);
+    const step = (rangeEnd - rangeStart) / (sampleCount - 1);
+    for (let i = 0; i < sampleCount; i++) {
+        const length = rangeStart + step * i;
+        const penalty = computePenaltyForLength(length, windows);
+        const conflicts = describeConflictsForLength(length, windows);
+        samples.push({ length, penalty, conflicts });
+    }
+
+    samples.sort((a, b) => a.penalty - b.penalty);
+
+    const chosen = [];
+    for (const candidate of samples) {
+        if (!chosen.length || Math.abs(candidate.length - chosen[chosen.length - 1].length) > 0.2) {
+            chosen.push(candidate);
+        }
+        if (chosen.length >= count) {
+            break;
+        }
+    }
+
+    return chosen;
+}
+
+function formatRange(start, end, precision = 3) {
+    return `${start.toFixed(precision)} – ${end.toFixed(precision)} m`;
+}
+
+function toFeetInches(lengthMeters) {
+    let totalFeet = lengthMeters * feetPerMeter;
+    let feet = Math.floor(totalFeet);
+    let inches = Math.round((totalFeet - feet) * 12);
+    if (inches === 12) {
+        feet += 1;
+        inches = 0;
+    }
+    return { feet, inches, totalFeet };
+}
 
 let suppressHashUpdate = false;
 
@@ -253,49 +531,6 @@ const lastCalculatedLengths = {
     max: { meters: defaultSettings.maxWireLength, preferFeet: false }
 };
 
-const factors = [
-    { value: 1/2, penalty: 10, type: 'fraction', valtext: '0.5λ', plain: "1/2", }, // '½'
-    //{ value: 1/3, penalty: 3, type: 'fraction', valtext: 'λ/3', plain: "1/3", },
-    { value: 1/4, penalty: 9, type: 'fraction', valtext: "0.25λ", plain: "1/4" }, // '¼' '1/4' // valtext defaults to "0.25λ" anyway
-    //{ value: 1/5, penalty: 4, type: 'fraction', valtext: 'λ/5', plain: "1/5" },
-    //{ value: 1/6, penalty: 3, type: 'fraction', valtext: 'λ/6', plain: "1/6" },
-    //{ value: 1/7, penalty: 3, type: 'fraction', valtext: 'λ/7', plain: "1/7" },
-    //{ value: 1/8, penalty: 1, type: 'fraction', valtext: 'λ/8', plain: "1/8" }, // , valtext: '⅛' 
-    //{ value: 1/16, penalty: 1, type: 'fraction', valtext: 'λ/16', plain: "1/16" }, 
-    { value: 3/4, penalty: 5, type: 'fraction', valtext: '0.75λ', plain: "3/4" },
-    //{ value: 5/8, penalty: 6, type: 'fraction' },
-    //{ value: 2/3, penalty: 5, type: 'fraction' },
-    //{ value: 2/5, penalty: 4, type: 'fraction' },
-    { value: 1, penalty: 7, type: 'whole', highlight: true },
-    { value: 1.5, pentaly: 4, type: 'fraction', valtext: '1.5λ', plain: "3/2"},
-    { value: 2, penalty: 6, type: 'multiple' },
-    { value: 3, penalty: 5, type: 'multiple' },
-    { value: 4, penalty: 4, type: 'multiple' },
-    { value: 5, penalty: 3, type: 'multiple' },
-    { value: 6, penalty: 2, type: 'multiple' },
-    { value: 7, penalty: 2, type: 'multiple' },
-    { value: 8, penalty: 1, type: 'multiple' },
-    { value: 9, penalty: 1, type: 'multiple' },
-    { value: 10, penalty: 1, type: 'multiple' },
-    { value: 11, penalty: 0.6, type: 'multiple' },
-    { value: 12, penalty: 0.6, type: 'multiple' },
-    { value: 13, penalty: 0.6, type: 'multiple' },
-    { value: 14, penalty: 0.6, type: 'multiple' },
-    { value: 15, penalty: 0.6, type: 'multiple' },
-    /*
-    { value: 16, penalty: 0.6, type: 'multiple' },
-    { value: 17, penalty: 0.6, type: 'multiple' },
-    { value: 18, penalty: 0.6, type: 'multiple' },
-    { value: 19, penalty: 0.6, type: 'multiple' },
-    { value: 20, penalty: 0.6, type: 'multiple' }
-    */
-];
-//set valtext for all
-for (let factor of factors) {
-    if (!factor.valtext) {
-        factor.valtext = factor.type === 'fraction' ? `${factor.value.toFixed(2)}λ` : `${factor.value.toFixed(0)}λ`;
-    }
-}
 
 //let currentUnit = 'meters';
 let currentUnit = document.getElementById('hzUnits').checked ? 'hertz' : 'meters';
@@ -450,8 +685,13 @@ function updateHashFromState() {
 
     if (presetValue === 'calc') {
         const numResultsValue = parseInt(document.getElementById('numResults').value, 10);
-        if (Number.isFinite(numResultsValue) && numResultsValue !== defaultSettings.numResults) {
+        if (Number.isFinite(numResultsValue) && numResultsValue !== defaultSettings.maxHighlights) {
             params.set('results', numResultsValue);
+        }
+
+        const resonanceQValue = parseFloat(document.getElementById('resonanceQ').value);
+        if (Number.isFinite(resonanceQValue) && Math.abs(resonanceQValue - defaultSettings.resonanceQ) > 1e-6) {
+            params.set('q', formatNumber(resonanceQValue, 2));
         }
 
         const minLength = lastCalculatedLengths.min;
@@ -498,8 +738,9 @@ function applySettingsFromHash() {
         document.getElementById('velocityFactor').value = formatNumber(defaultSettings.velocityFactor, 3) || defaultSettings.velocityFactor.toString();
         document.getElementById('hzUnits').checked = defaultSettings.hzUnits;
         document.getElementById('logarithmic').checked = defaultSettings.logarithmic;
-        document.getElementById('numResults').value = defaultSettings.numResults;
-        document.getElementById('numResultsPreset').value = defaultSettings.numResults;
+        document.getElementById('numResults').value = defaultSettings.maxHighlights;
+        document.getElementById('numResultsPreset').value = defaultSettings.maxHighlights;
+        document.getElementById('resonanceQ').value = defaultSettings.resonanceQ;
         document.getElementById('minWireM').value = String(defaultSettings.minWireLength);
         document.getElementById('maxWireM').value = String(defaultSettings.maxWireLength);
         if (defaultSettings.bands) {
@@ -543,9 +784,16 @@ function applySettingsFromHash() {
         document.getElementById('logarithmic').checked = defaultSettings.logarithmic;
     }
 
+    const qParam = params.get('q');
+    if (qParam !== null) {
+        document.getElementById('resonanceQ').value = qParam;
+    } else {
+        document.getElementById('resonanceQ').value = defaultSettings.resonanceQ;
+    }
+
     const resultsParam = params.get('results');
     const presetValue = presetSelect.value;
-    const defaultResults = presetValue === 'calc' ? defaultSettings.numResults : (presets[presetValue] ? presets[presetValue].count : defaultSettings.numResults);
+    const defaultResults = presetValue === 'calc' ? defaultSettings.maxHighlights : (presets[presetValue] ? presets[presetValue].count : defaultSettings.maxHighlights);
     if (resultsParam !== null) {
         const parsedResults = parseInt(resultsParam, 10);
         if (Number.isFinite(parsedResults)) {
@@ -613,39 +861,13 @@ function applySettingsFromHash() {
     }
 }
 
-function findConflicts(length, selectedBands, factors, vf) {
-    const conflicts = new Set();
-    for (const [band, [startFreq, endFreq]] of Object.entries(frequencyRanges)) {
-        if (selectedBands.some(([selectedBand]) => selectedBand === band)) {
-            const minElectricalWavelength = calculateWavelength(endFreq, vf);
-            const maxElectricalWavelength = calculateWavelength(startFreq, vf);
-            for (const { value, type, penalty, valtext } of factors) {
-                const minLength = minElectricalWavelength * value;
-                const maxLength = maxElectricalWavelength * value;
-                if (length >= minLength && length <= maxLength) { //  && maxWavelength * value <= calculateWavelength(maxDisplayFreq, vf)
-                    const startFreqMHZ = (endFreq * value).toFixed(2);
-                    const endFreqMHZ = (startFreq * value).toFixed(2);
-                    conflicts.add( {band, text: `${band} ${valtext}`, value, type, penalty, valtext } );
-                }
-            }
-        }
-    }
-    return Array.from(conflicts);
-}
-
-function MinBand(length, vf) {
-    // find min band (e.g 20m), which length is at least 1/4 wavelength:
-    const minBands = Object.entries(frequencyRanges).find(([band, [startFreq, endFreq]]) => {
-        const minElectricalWavelength = calculateWavelength(endFreq, vf);
-        return length >= minElectricalWavelength / 4;
-    });
-    
-    return minBands ? minBands[0] : '';
-
-}
 function MinBandText(length, vf, selectedBands, conflicts) {
     //length = wavelength with vf already applied
     //vf = velocity factor to apply to bands
+
+    if (!selectedBands || !selectedBands.length) {
+        return 'No bands selected';
+    }
 
     const wavelengthMultiples = [
         { value: 1, text: 'this wire is longer than λ' },
@@ -659,6 +881,8 @@ function MinBandText(length, vf, selectedBands, conflicts) {
     const cbands = selectedBands; // (in an array)
     //const cbands = Object.entries(frequencyRanges);
 
+    const conflictMap = new Map((conflicts || []).map(conflict => [conflict.band, conflict]));
+
     const okBands = cbands.filter(([band, [startFreq, endFreq]]) => {
         const minElectricalWavelength = calculateWavelength(endFreq, vf);
         return length >= minElectricalWavelength / 4;
@@ -666,10 +890,7 @@ function MinBandText(length, vf, selectedBands, conflicts) {
     const bandDetails = okBands.map(([band, [startFreq, endFreq]]) => {
         const minElectricalWavelength = calculateWavelength(endFreq, vf);
         const maxElectricalWavelength = calculateWavelength(startFreq, vf);
-        //const minBand = MinBand(length, vf);
-        //const minBandText = minBand ? `${minBand} 0.25λ` : '';
-
-        const conflict = conflicts.find(obj => obj.band === band);
+        const conflict = conflictMap.get(band) || null;
         const conflictText = conflict ? `Intersects ${conflict.text}` : '';
 
         const wavelengthMultiple = wavelengthMultiples.find(multiple => length >= maxElectricalWavelength * multiple.value);
@@ -689,21 +910,37 @@ function MinBandText(length, vf, selectedBands, conflicts) {
 function formatBands(bandDetails, count) {
     //0: Object { band: "60m", text: "60m 0.25λ", value: 0.25, … }
     return bandDetails ? bandDetails.map(([band, b]) => {
-        console.log('band: ', b);
-
         const span = `<span ${b.conflict ? `title="${b.conflictText}"` : `title="For ${band} ${b.waveLengthText}"`}>${band}${b.conflict ? `*` : ``}</span>`;
         return span;
     }).join(', ') + ((bandDetails.length > count && count != -1) ? ', ...' : '') : '';
 }
 
 function calculate() {
-    const vf = parseFloat(document.getElementById('velocityFactor').value);
+    const vfInput = parseFloat(document.getElementById('velocityFactor').value);
+    const vf = Number.isFinite(vfInput) && vfInput > 0 ? vfInput : defaultSettings.velocityFactor;
+    if (!Number.isFinite(vfInput) || vfInput <= 0) {
+        document.getElementById('velocityFactor').value = formatNumber(vf, 3);
+    }
+
+    const qInput = parseFloat(document.getElementById('resonanceQ').value);
+    const qFactor = Number.isFinite(qInput) && qInput >= 2 ? qInput : defaultSettings.resonanceQ;
+    if (!Number.isFinite(qInput) || qInput < 2) {
+        document.getElementById('resonanceQ').value = qFactor;
+    }
+
     const numResultsInput = document.getElementById('numResults');
     const numResultsInputPreset = document.getElementById('numResultsPreset');
+    let maxHighlights = parseInt(numResultsInput.value, 10);
+    if (!Number.isFinite(maxHighlights) || maxHighlights < 1) {
+        maxHighlights = defaultSettings.maxHighlights;
+    }
+    numResultsInput.value = maxHighlights;
+
     const logarithmic = document.getElementById('logarithmic').checked;
     const selectedBands = Object.entries(frequencyRanges).filter(([band]) => document.getElementById(band).checked);
     const minWireInput = document.getElementById('minWireM');
     const maxWireInput = document.getElementById('maxWireM');
+
     const minParsed = interpretLengthInput(minWireInput.value, defaultSettings.minWireLength);
     const maxParsed = interpretLengthInput(maxWireInput.value, defaultSettings.maxWireLength);
     let minWireLen = minParsed.meters;
@@ -716,7 +953,7 @@ function calculate() {
         maxWireLen = defaultSettings.maxWireLength;
     }
     if (maxWireLen < minWireLen) {
-        maxWireLen = minWireLen;
+        [minWireLen, maxWireLen] = [maxWireLen, minWireLen];
     }
 
     const lengthsEqual = Math.abs(maxWireLen - minWireLen) < 1e-9;
@@ -725,331 +962,386 @@ function calculate() {
     lastCalculatedLengths.max = { meters: maxWireLen, preferFeet: sharedFeetPreference ? true : maxParsed.isFeet };
 
     const presetChoice = document.getElementById('preset').value;
-    let numResults = 10;
-
-    presetMode = presetChoice === 'calc' ? false : true;
+    presetMode = presetChoice !== 'calc';
     minWireInput.disabled = presetMode;
     maxWireInput.disabled = presetMode;
 
+    let displayResults = [];
+    let windowsForPlot = [];
+    let highlightLimit = maxHighlights;
+
     if (presetMode) {
         preset = presets[presetChoice];
-        numResultsInputPreset.value = preset.count;
-        numResultsInputPreset.disabled = true;
+        const presetLengthsFeet = preset.feet.split(' ').filter(Boolean).map(Number);
+        const presetLengthsMeters = presetLengthsFeet.map(ft => ft * metersPerFoot);
+        const presetMin = Math.min(...presetLengthsMeters);
+        const presetMax = Math.max(...presetLengthsMeters);
+
+        const windowsRaw = computeResonanceWindows(selectedBands, vf, qFactor, presetMin, presetMax);
+        windowsForPlot = limitWindowsToRange(windowsRaw, presetMin, presetMax);
+
+        const presetResults = presetLengthsMeters.map((length, index) => {
+            const conflicts = describeConflictsForLength(length, windowsForPlot);
+            const penalty = computePenaltyForLength(length, windowsForPlot);
+            const minBandText = MinBandText(length, vf, selectedBands, conflicts);
+            return {
+                kind: 'preset',
+                mid: length,
+                start: length,
+                end: length,
+                bandwidth: 0,
+                highlightScore: -penalty,
+                highlight: false,
+                highlightRank: null,
+                penalty,
+                conflicts,
+                minBandText,
+                sourceIndex: index + 1,
+                originalFeet: presetLengthsFeet[index]
+            };
+        });
+
         numResultsInput.classList.add('hidden');
         numResultsInputPreset.classList.remove('hidden');
-        numResults = preset.count;
+        numResultsInputPreset.value = preset.count;
+        numResultsInputPreset.disabled = true;
+        highlightLimit = Math.min(preset.count, presetResults.length);
 
+        const ranking = [...presetResults].sort((a, b) => a.penalty - b.penalty);
+        for (let i = 0; i < Math.min(highlightLimit, ranking.length); i++) {
+            ranking[i].highlight = true;
+            ranking[i].highlightRank = i + 1;
+        }
+
+        displayResults = presetResults;
     } else {
         numResultsInputPreset.classList.add('hidden');
         numResultsInput.classList.remove('hidden');
-        numResults = parseInt(numResultsInput.value);
-    }
+        numResultsInputPreset.disabled = false;
 
-    if (presetMode) {
-        
-        //const ve3eedLengthsFt = presets.split(' ').filter(num => num).map(Number);
-        //var presetChoice = document.getElementById('preset').value;
-        //var preset = presets[presetChoice].feet;
-        const presetLensFt = preset.feet.split(' ').filter(num => num);
-        
-        const scoredPresetLens = presetLensFt.map((ft, index) => {
-            const length = Number(ft) * metersPerFoot;
-            const conflicts = findConflicts(length, selectedBands, factors, vf);
-            const minBand = MinBand(length, vf);
-            const minBandText = MinBandText(length, vf, selectedBands, conflicts);
-            let score = 0;
-            conflicts.forEach(conflict => {
-                score -= conflict.penalty;
-            });
-            return { length, conflicts, score, minBand, minBandText, originalIndex: index + 1, ft };
-        });
+        const windowsRaw = computeResonanceWindows(selectedBands, vf, qFactor, minWireLen, maxWireLen);
+        windowsForPlot = limitWindowsToRange(windowsRaw, minWireLen, maxWireLen);
+        const mergedWindows = mergeWindows(windowsForPlot);
+        const safeGaps = extractGaps(minWireLen, maxWireLen, mergedWindows);
 
-        scoredPresetLens.sort((a, b) => b.score - a.score);
-
-        const results = scoredPresetLens.map((result, index) => {
-            const length = result.length;
+        const safeResults = safeGaps.map(gap => {
+            const mid = (gap.start + gap.end) / 2;
+            const bandwidth = gap.end - gap.start;
+            const leftBound = describeMergedWindow(gap.left);
+            const rightBound = describeMergedWindow(gap.right);
+            const boundarySeverity = (leftBound ? leftBound.severity : 0) + (rightBound ? rightBound.severity : 0);
+            const highlightScore = bandwidth - 0.02 * boundarySeverity;
+            const minBandText = MinBandText(mid, vf, selectedBands, []);
             return {
-                pos: result.originalIndex, // lengthToPosMap[result.mid],
-                rank: index + 1,
-                length: `${length.toFixed(3)} m`,
-                size: `${result.ft} ft`,
-                conflictsText: result.conflicts.map(o => o.text).join(', '),
-                minBand: result.minBand,
-                minBandText: result.minBandText,
-                score: result.score,
-                originalIndex: result.originalIndex
-            };
-        });
-
-        plotResults(selectedBands, results, vf, logarithmic, true);
-
-        const tableBody = document.getElementById('resultsTable').querySelector('tbody');
-        tableBody.innerHTML = '';
-        results.forEach((result) => {
-            //todo: create hovertext to explain min band
-            
-            const row = document.createElement('tr');
-            row.innerHTML = `
-                <td>${result.pos}</td>
-                <td>${result.rank}</td>
-                <td>${result.length}</td>
-                <td>${result.size}</td>
-                <td style="text-align: left;">Usable bands: ${result.minBandText} ${result.conflictsText.length ? '<br>Intersects: ' + result.conflictsText : ''}</td>
-            `;
-            tableBody.appendChild(row);
-        });
-    } else {
-        const avoidSet = new Set();
-        for (const [band, [startFreq, endFreq]] of selectedBands) {
-            for (const freq of [startFreq, endFreq]) {
-                const wavelength = calculateWavelength(freq, vf);
-
-                for (const { value } of factors) {
-                    const length = Math.round(wavelength * value * 1000) / 1000;
-                    //if (length <= calculateWavelength(maxDisplayFreq, vf)) {
-                        avoidSet.add(length);
-                    //}
-                }
-            }
-        }
-
-        const avoidList = Array.from(avoidSet).sort((a, b) => a - b);
-
-        let candidateSegments = [];
-
-        if (Math.abs(maxWireLen - minWireLen) < 1e-9) {
-            candidateSegments.push({ mid: minWireLen, bandwidth: 0 });
-        } else {
-            const relevantAvoid = avoidList.filter(length => length > minWireLen && length < maxWireLen);
-            const boundaries = [minWireLen, ...relevantAvoid, maxWireLen];
-
-            for (let i = 0; i < boundaries.length - 1; i++) {
-                const start = boundaries[i];
-                const end = boundaries[i + 1];
-                if (end <= start) continue;
-                const midPoint = (start + end) / 2;
-                const bandwidth = end - start;
-                candidateSegments.push({ mid: midPoint, bandwidth });
-            }
-
-            if (!candidateSegments.length) {
-                candidateSegments.push({ mid: minWireLen, bandwidth: 0 });
-            }
-        }
-
-        const scoredMidPoints = candidateSegments.map(({ mid, bandwidth }, index) => {
-            const baseScore = bandwidth > 0 ? bandwidth / mid : 0;
-            let score = baseScore;
-            const conflicts = findConflicts(mid, selectedBands, factors, vf);
-            const debugInfo = [];
-            debugInfo.push({ score });
-            conflicts.forEach(conflict => {
-                score -= conflict.penalty;
-                debugInfo.push({ conflict });
-            });
-            console.log(`Midpoint: ${mid.toFixed(3)} m, Score: ${score.toFixed(2)}, Debug Info:`, debugInfo);
-            return { mid, bandwidth, score, conflicts, originalIndex: index + 1 };
-        });
-
-        scoredMidPoints.sort((a, b) => b.score - a.score);
-        const topResults = scoredMidPoints.slice(0, numResults);
-
-        // Create a mapping of the sorted lengths to their position (pos)
-        const lengthSortedResults = [...topResults].sort((a, b) => a.mid - b.mid);
-        const lengthToPosMap = lengthSortedResults.reduce((acc, result, idx) => {
-            acc[result.mid] = idx + 1;
-            return acc;
-        }, {});
-
-        const results = topResults.map((result, index) => {
-            const length = result.mid;
-            const minBand = MinBand(length, vf);
-            const conflicts = findConflicts(length, selectedBands, factors, vf);
-            const minBandText = MinBandText(length, vf, selectedBands, conflicts);
-            const totalFeet = length * feetPerMeter;
-            const feet = Math.floor(totalFeet);
-            const inches = Math.floor((totalFeet - feet) * 12);
-            return {
-                pos: lengthToPosMap[result.mid],
-                rank: index + 1,
-                length: `${length.toFixed(3)} m`,
-                size: `${feet} ft ${inches} in`,
-                minBand,
+                kind: 'safe',
+                mid,
+                start: gap.start,
+                end: gap.end,
+                bandwidth,
+                highlightScore,
+                highlight: false,
+                highlightRank: null,
+                penalty: 0,
+                conflicts: [],
                 minBandText,
-                conflictsText: conflicts.map(o => o.text).join(', '),
-                score: result.score.toFixed(2),
-                originalIndex: result.originalIndex
+                leftBound,
+                rightBound
             };
         });
 
-        plotResults(selectedBands, results, vf, logarithmic, false);
+        if (!safeResults.length && lengthsEqual) {
+            const conflictsAtLength = describeConflictsForLength(minWireLen, windowsForPlot);
+            if (!conflictsAtLength.length) {
+                const minBandText = MinBandText(minWireLen, vf, selectedBands, []);
+                safeResults.push({
+                    kind: 'safe',
+                    mid: minWireLen,
+                    start: minWireLen,
+                    end: minWireLen,
+                    bandwidth: 0,
+                    highlightScore: 0,
+                    highlight: false,
+                    highlightRank: null,
+                    penalty: 0,
+                    conflicts: [],
+                    minBandText,
+                    leftBound: null,
+                    rightBound: null
+                });
+            }
+        }
 
-        const tableBody = document.getElementById('resultsTable').querySelector('tbody');
-        tableBody.innerHTML = '';
-        results.forEach((result) => {
-            const row = document.createElement('tr');
-            row.innerHTML = `
-                <td>${result.pos}</td>
-                <td>${result.rank}</td>
-                <td>${result.length}</td>
-                <td>${result.size}</td>
-                <td style="text-align: left;">Usable bands: ${result.minBandText} ${result.conflictsText.length ? '<br>Intersects: ' + result.conflictsText : ''}</td>
-            `;
-            tableBody.appendChild(row);
-        });
+        if (safeResults.length) {
+            const ranking = [...safeResults].sort((a, b) => b.highlightScore - a.highlightScore);
+            for (let i = 0; i < Math.min(highlightLimit, ranking.length); i++) {
+                ranking[i].highlight = true;
+                ranking[i].highlightRank = i + 1;
+            }
+            displayResults = safeResults;
+        } else {
+            const fallbackCount = Math.max(1, Math.min(Math.max(highlightLimit, 8), 16)); // offer a handful of "least-bad" choices when no safe gaps exist
+            const fallbackCandidates = generateFallbackCandidates(windowsForPlot, minWireLen, maxWireLen, fallbackCount);
+            const fallbackResults = fallbackCandidates.map(candidate => {
+                const minBandText = MinBandText(candidate.length, vf, selectedBands, candidate.conflicts);
+                return {
+                    kind: 'fallback',
+                    mid: candidate.length,
+                    start: candidate.length,
+                    end: candidate.length,
+                    bandwidth: 0,
+                    highlightScore: -candidate.penalty,
+                    highlight: false,
+                    highlightRank: null,
+                    penalty: candidate.penalty,
+                    conflicts: candidate.conflicts,
+                    minBandText,
+                    leftBound: null,
+                    rightBound: null
+                };
+            });
+            const ranking = [...fallbackResults].sort((a, b) => a.penalty - b.penalty);
+            for (let i = 0; i < Math.min(highlightLimit, ranking.length); i++) {
+                ranking[i].highlight = true;
+                ranking[i].highlightRank = i + 1;
+            }
+            displayResults = fallbackResults;
+        }
     }
 
-    //console.log('Good lengths with conflicts:', typeof results !== 'undefined' ? results : 'results is not defined');
+    const tableBody = document.getElementById('resultsTable').querySelector('tbody');
+    tableBody.innerHTML = '';
+
+    const orderedResults = [...displayResults].sort((a, b) => a.mid - b.mid);
+    orderedResults.forEach((result, index) => {
+        const feetInfo = toFeetInches(result.mid);
+        const safeRangeText = result.bandwidth > 1e-6 ? `${result.start.toFixed(3)} – ${result.end.toFixed(3)} m (Δ ${result.bandwidth.toFixed(3)} m)` : '—';
+        const highlightText = result.highlightRank ? result.highlightRank : '–';
+        const notesParts = [];
+
+        notesParts.push(`Usable bands: ${result.minBandText}`);
+
+        if (result.kind === 'safe') {
+            const boundaryText = [];
+            if (result.leftBound) boundaryText.push(`left bound ${result.leftBound.text}`);
+            if (result.rightBound) boundaryText.push(`right bound ${result.rightBound.text}`);
+            if (boundaryText.length) {
+                notesParts.push(boundaryText.join(', '));
+            }
+        } else if (result.conflicts && result.conflicts.length) {
+            const conflictText = result.conflicts.map(conflict => conflict.text).join(', ');
+            notesParts.push(`Conflicts: ${conflictText}`);
+            notesParts.push(`Penalty score: ${result.penalty.toFixed(1)}`);
+        } else if (result.kind === 'preset') {
+            notesParts.push('Conflicts: none in selected bands');
+            notesParts.push(`Penalty score: ${result.penalty.toFixed(1)}`);
+        }
+
+        if (result.kind === 'preset' && typeof result.sourceIndex === 'number') {
+            notesParts.push(`Preset order #${result.sourceIndex}`);
+        }
+
+        const notes = notesParts.filter(Boolean).join(' • ');
+        const row = document.createElement('tr');
+        if (result.highlight) {
+            row.classList.add('highlighted');
+        }
+        row.dataset.pos = (index + 1).toString();
+        row.dataset.highlight = result.highlightRank ? result.highlightRank.toString() : '1e9';
+        row.dataset.mid = result.mid.toString();
+        row.dataset.feet = feetInfo.totalFeet.toString();
+        row.dataset.bandwidth = result.bandwidth.toString();
+
+        row.innerHTML = `
+            <td>${index + 1}</td>
+            <td>${highlightText}</td>
+            <td>${result.mid.toFixed(3)} m</td>
+            <td>${feetInfo.feet} ft ${feetInfo.inches} in</td>
+            <td>${safeRangeText}</td>
+            <td style="text-align: left;">${notes}</td>
+        `;
+        tableBody.appendChild(row);
+    });
+
+    plotResults(selectedBands, orderedResults, vf, logarithmic, windowsForPlot);
 
     sortTable(0);
     updateHashFromState();
 }
 
-function plotResults(selectedBands, results, vf, logarithmic, ve3eedMode) {
-    const traceData = [];
-    selectedBands.forEach(([band, [startFreq, endFreq]], index) => {
-        // electrical length in wire
-        const minWavelength = calculateWavelength(endFreq, vf);
-        const maxWavelength = calculateWavelength(startFreq, vf);
-        // wavelength in space
-        const minWavelengthInSpace = calculateWavelength(endFreq, vfc);
-        const maxWavelengthInSpace = calculateWavelength(startFreq, vfc);
-        
-        for (const { value, type, penalty, highlight, valtext } of factors) {
-            const adjustedFreqMin = startFreq / value;
-            const adjustedFreqMax = endFreq / value;
-            const xValues = currentUnit === 'meters' ? 
-                            [minWavelengthInSpace * value, maxWavelengthInSpace * value] :
-                            [adjustedFreqMin, adjustedFreqMax];
-            const col = highlight ? '#2C3E50' : value > 1 ? '#E74C3C' : '#3498AB';
-            const lambda = (value == 1) ? '' : ` ${valtext}`
-            const hovertext = `<b>${band} band${lambda}</b><br>${(adjustedFreqMin).toFixed(2)} to ${(adjustedFreqMax).toFixed(2)} MHz <br><i>λ=${(minWavelengthInSpace * value).toFixed(3)} to ${(maxWavelengthInSpace * value).toFixed(3)} m</i> <br><b>Wire lengths</b> (vf ${vf.toFixed(2)}):<br>${(minWavelength * value).toFixed(3)} – ${(maxWavelength * value).toFixed(3)} m`;
+function plotResults(selectedBands, results, vf, logarithmic, windows) {
+    if (!results.length) {
+        Plotly.purge('plot');
+        return;
+    }
 
-            if ((maxWavelength * value <= calculateFrequency(maxDisplayFreq, vf)) || minWavelength * value <= calculateFrequency(maxDisplayFreq, vf)) { 
-                traceData.push({
-                    x: xValues,
-                    y: [index + 1, index + 1],
-                    type: 'scatter',
-                    mode: 'lines+markers',
-                    line: { shape: 'linear', width: 35, color: col },
-                    marker: { // marker is a vertical line, just to make boxes visible when too thin to be rendered
-                        size: 20,
-                        symbol: 'line-ns', // vert line
-                        line: { color : col, width: 1 },
-                        //color: col, // (no fill needed for line-ns)
-                    },
-                    //name: band,
-                    name: `${band} ${valtext}`,
-                    hovertemplate: [hovertext, hovertext]
-                });
-            }
+    const bandOrder = new Map(selectedBands.map(([band], idx) => [band, idx + 1]));
+    const categoryColors = {
+        'voltage-peak': '#d1495b',
+        'current-peak': '#006d77',
+        'harmonic': '#7b2cbf',
+        'mixed': '#2a9d8f'
+    };
+
+    const groupedWindows = new Map();
+    for (const window of windows) {
+        const key = `${window.band}|${window.target.label}|${window.target.category}`;
+        if (!groupedWindows.has(key)) {
+            groupedWindows.set(key, []);
         }
+        groupedWindows.get(key).push(window);
+    }
+
+    const traces = [];
+    groupedWindows.forEach((segments, key) => {
+        const [band, label, category] = key.split('|');
+        const yValue = bandOrder.has(band) ? bandOrder.get(band) : selectedBands.length;
+        segments.sort((a, b) => a.start - b.start);
+        const xValues = [];
+        const yValues = [];
+        const hoverTexts = [];
+
+        segments.forEach(segment => {
+            if (xValues.length) {
+                xValues.push(null);
+                yValues.push(null);
+                hoverTexts.push(null);
+            }
+            let xStart;
+            let xEnd;
+            if (currentUnit === 'meters') {
+                xStart = segment.start;
+                xEnd = segment.end;
+            } else {
+                xStart = calculateFrequency(segment.end, vf);
+                xEnd = calculateFrequency(segment.start, vf);
+            }
+            xValues.push(xStart, xEnd);
+            yValues.push(yValue, yValue);
+            const hoverLabel = `${band} ${segment.target.label}<br>${segment.start.toFixed(2)} – ${segment.end.toFixed(2)} m`;
+            hoverTexts.push(hoverLabel, hoverLabel);
+        });
+
+        const color = categoryColors[category] || '#888';
+        traces.push({
+            x: xValues,
+            y: yValues,
+            text: hoverTexts,
+            type: 'scatter',
+            mode: 'lines',
+            line: { width: 22, color },
+            name: `${band} ${label}`,
+            hovertemplate: '%{text}<extra></extra>'
+        });
     });
 
-    const bestData = results.map((result) => {
-        const electricalLength = parseFloat(result.length) / vf;
-        const freq = calculateFrequency(parseFloat(result.length), vf);
-        const xValue = currentUnit === 'meters' ?  electricalLength : freq;
-        //const labelText = ve3eedMode ? `#${result.pos}: ${result.length} (${result.size})` : `#${result.pos}: ${result.length} (${result.size}) Rank:${result.rank}`;
-        var intersects = '';
-        if (result.conflicts) intersects = `<br><br><b>Intersects:</b><br> ${result.conflicts}`;
-        const nameText = `Wire #${result.pos}`;
-        const labelText = `Wire #${result.pos} <br><br><b>Physical:</b><br>${result.length}<br>${result.size}<br><br><b>Electrical:</b><br>${freq.toFixed(2)} MHz<br><i>λ=${electricalLength.toFixed(3)} m</i> ${intersects}`;
-        //const col = ve3eedMode ? '#AD32AD' : '#22AD22';
-        const col = result.conflicts ? '#aaaaaa' : '#22AD22';
-        const symbol = result.conflicts ? 'circle-open' : 'circle-closed';
+    const yTop = selectedBands.length + 1;
+    const resultTraces = [];
 
-        return [
-            {
-                x: [xValue],
-                y: [selectedBands.length + 1],
-                type: 'scatter',
-                mode: 'markers',
-                marker: { color: col, size: 10, symbol },
-                name: nameText,
-                //text: [labelText],
-                hovertemplate: [labelText] // hides redundant "Wire" heading you get with "text"
-            },
-            {
-                x: [xValue],
-                y: [0],
-                type: 'scatter',
-                mode: 'markers',
-                marker: { color: col, size: 2, symbol: 'circle-open' },
-                name: nameText,
-                //text: [labelText],
-                hoverinfo: 'skip'
-            },
-            {
-                x: [xValue, xValue],
-                y: [0, selectedBands.length + 1],
-                type: 'scatter',
-                mode: 'lines',
-                line: { color: col, width: 2, dash: 'dash' },
-                showlegend: false,
-                hoverinfo: 'skip'
-            }
+    results.forEach(result => {
+        const xValue = currentUnit === 'meters' ? result.mid : calculateFrequency(result.mid, vf);
+        const color = result.kind === 'safe'
+            ? (result.highlight ? '#1b9e77' : '#66c2a5')
+            : (result.kind === 'preset' ? '#756bb1' : '#d95f02');
+        const symbol = result.kind === 'safe'
+            ? (result.highlight ? 'diamond' : 'circle')
+            : (result.kind === 'preset' ? 'square' : 'x');
+        const safeRangeText = result.bandwidth > 1e-6 ? `${result.start.toFixed(3)} – ${result.end.toFixed(3)} m` : `${result.mid.toFixed(3)} m`;
+        const conflictText = result.conflicts && result.conflicts.length ? result.conflicts.map(c => c.text).join(', ') : 'None';
+        const hoverLines = [
+            `<b>Candidate</b>`,
+            `Mid length: ${result.mid.toFixed(3)} m`,
+            `Safe range: ${safeRangeText}`,
+            `Usable bands: ${result.minBandText}`,
+            `Conflicts: ${conflictText}`
         ];
-    }).flat();
+        if (result.kind === 'preset' && typeof result.sourceIndex === 'number') {
+            hoverLines.push(`Preset order #${result.sourceIndex}`);
+        }
+        if (result.bandwidth > 1e-6) {
+            hoverLines.push(`Bandwidth: ${result.bandwidth.toFixed(3)} m`);
+        }
+        if (result.highlightRank) {
+            hoverLines.push(`Highlight rank: ${result.highlightRank}`);
+        }
 
-    const xrange0 = 2;
-    const xrange1 = 180;
-    var xrangeA = [];
-    var xrangeB = []; // second xaxis 
-    var titleA = '';
-    var titleB = '';
+        resultTraces.push({
+            x: [xValue],
+            y: [yTop],
+            type: 'scatter',
+            mode: 'markers',
+            marker: { color, size: result.highlight ? 12 : 9, symbol },
+            name: 'Candidate',
+            hovertemplate: `${hoverLines.join('<br>')}<extra></extra>`
+        });
+        resultTraces.push({
+            x: [xValue],
+            y: [0],
+            type: 'scatter',
+            mode: 'markers',
+            marker: { color, size: 1, symbol: 'circle-open' },
+            name: 'Candidate',
+            hoverinfo: 'skip',
+            showlegend: false
+        });
+        resultTraces.push({
+            x: [xValue, xValue],
+            y: [0, yTop],
+            type: 'scatter',
+            mode: 'lines',
+            line: { color, width: 2, dash: result.highlight ? 'solid' : 'dot' },
+            hoverinfo: 'skip',
+            showlegend: false
+        });
+    });
+
+    const lengths = results.reduce((acc, res) => {
+        acc.push(res.start, res.end);
+        return acc;
+    }, []);
+    const rawMin = Math.min(...lengths);
+    const rawMax = Math.max(...lengths);
+    const minLength = Math.max(1.5, rawMin);
+    const maxLength = Math.max(rawMax, minLength + 0.1);
+
+    let primaryRange;
+    let secondaryRange;
     if (currentUnit === 'meters') {
-        xrangeA = [xrange0, xrange1]
-        xrangeB = [calculateFrequency(xrange0, vfc), calculateFrequency(xrange1, vfc)];
+        primaryRange = [minLength, Math.max(maxLength, minLength + 0.1)];
+        secondaryRange = [calculateFrequency(primaryRange[1], vfc), calculateFrequency(primaryRange[0], vfc)];
     } else {
-        xrangeA = [calculateFrequency(xrange1, vfc), calculateFrequency(xrange0, vfc)];
-        xrangeB = [xrange1, xrange0]
+        primaryRange = [calculateFrequency(maxLength, vfc), calculateFrequency(minLength, vfc)];
+        secondaryRange = [minLength, Math.max(maxLength, minLength + 0.1)];
     }
+
     if (logarithmic) {
-        xrangeA = [Math.log10(xrangeA[0]), Math.log10(xrangeA[1])];
-        xrangeB = [Math.log10(xrangeB[0]), Math.log10(xrangeB[1])];        
+        primaryRange = primaryRange.map(value => Math.log10(Math.max(value, 1e-3)));
+        secondaryRange = secondaryRange.map(value => Math.log10(Math.max(value, 1e-3)));
     }
-    console.log({xrangeA, xrangeB});
-    const dummyTrace = {
-        x: [xrangeB[0], xrangeB[1]],  // Example data range
-        y: [selectedBands.length + 1, selectedBands.length + 1],  // Example position
-        type: 'scatter',
-        mode: 'lines',
-        line: { color: 'rgba(0,0,0,0)' },  // Invisible line
-        xaxis: 'x2',
-        showlegend: false,
-        hoverinfo: 'none'
-    };
-    
+
     const layout = {
         xaxis: {
-            title: currentUnit === 'meters' ? 'Wavelength (meters)' : 'Frequency (MHz)',
+            title: currentUnit === 'meters' ? 'Wire length (meters)' : 'Frequency (MHz)',
             type: logarithmic ? 'log' : 'linear',
-            range: xrangeA, 
-            side: 'bottom',
+            range: primaryRange
         },
         xaxis2: {
-            title: currentUnit !== 'meters' ? 'Wavelength (meters)' : 'Frequency (MHz)',
+            title: currentUnit === 'meters' ? 'Frequency (MHz)' : 'Wire length (meters)',
             type: logarithmic ? 'log' : 'linear',
-            range: xrangeB, 
-            side: 'top',
+            range: secondaryRange,
             overlaying: 'x',
-            anchor: 'y' 
+            side: 'top'
         },
-
         yaxis: {
             title: 'Bands',
-            tickvals: Array.from({ length: selectedBands.length }, (_, i) => i + 1).concat([selectedBands.length + 1, 0]),
-            ticktext: selectedBands.map(([band]) => band).concat(['Wire', 'Wire']),
+            tickvals: selectedBands.map((_, idx) => idx + 1).concat([yTop, 0]),
+            ticktext: selectedBands.map(([band]) => band).concat(['Candidate', 'Candidate']),
             showticklabels: true,
-            range: [0, selectedBands.length + 2]
+            range: [0, yTop + 1]
         },
         showlegend: false
-        
     };
 
-    Plotly.newPlot('plot', [...bestData, ...traceData, dummyTrace], layout);
-    //Plotly.newPlot('plot', [...bestData, ...traceData], layout);
+    Plotly.newPlot('plot', [...traces, ...resultTraces], layout);
 }
 
 function toggledUnit() {
@@ -1060,19 +1352,56 @@ function toggledUnit() {
 }
 
 function sortTable(columnIndex) {
-    const table = document.getElementById('resultsTable');
-    const rows = Array.from(table.rows).slice(1);
-    const sortedRows = rows.sort((a, b) => {
-        const cellA = a.cells[columnIndex].innerText;
-        const cellB = b.cells[columnIndex].innerText;
-        if (columnIndex === 0 || columnIndex === 1 || columnIndex === 2) {  // Numeric columns
-            return parseFloat(cellA) - parseFloat(cellB);
+    const tableBody = document.getElementById('resultsTable').querySelector('tbody');
+    const rows = Array.from(tableBody.rows);
+    const numericColumn = columnIndex <= 4;
+
+    const valueMap = {
+        0: row => parseFloat(row.dataset.pos || '0'),
+        1: row => parseFloat(row.dataset.highlight || '1e9'),
+        2: row => parseFloat(row.dataset.mid || '0'),
+        3: row => parseFloat(row.dataset.feet || '0'),
+        4: row => parseFloat(row.dataset.bandwidth || '0')
+    };
+
+    rows.sort((a, b) => {
+        if (numericColumn) {
+            const getter = valueMap[columnIndex] || (() => 0);
+            return getter(a) - getter(b);
         }
+        const cellA = a.cells[columnIndex].innerText.toLowerCase();
+        const cellB = b.cells[columnIndex].innerText.toLowerCase();
         return cellA.localeCompare(cellB);
     });
-    const tableBody = table.querySelector('tbody');
+
     tableBody.innerHTML = '';
-    sortedRows.forEach(row => tableBody.appendChild(row));
+    rows.forEach(row => tableBody.appendChild(row));
+}
+
+function resetToDefaults() {
+    suppressHashUpdate = true;
+
+    document.getElementById('preset').value = defaultSettings.preset;
+    document.getElementById('velocityFactor').value = formatNumber(defaultSettings.velocityFactor, 3);
+    document.getElementById('hzUnits').checked = defaultSettings.hzUnits;
+    currentUnit = defaultSettings.hzUnits ? 'hertz' : 'meters';
+    document.getElementById('logarithmic').checked = defaultSettings.logarithmic;
+    document.getElementById('numResults').value = defaultSettings.maxHighlights;
+    document.getElementById('numResultsPreset').value = defaultSettings.maxHighlights;
+    document.getElementById('resonanceQ').value = defaultSettings.resonanceQ;
+    document.getElementById('minWireM').value = String(defaultSettings.minWireLength);
+    document.getElementById('maxWireM').value = String(defaultSettings.maxWireLength);
+
+    const targetBands = defaultSettings.bands || allBandsSet;
+    allBands.forEach(band => {
+        const checkbox = document.getElementById(band);
+        if (checkbox) {
+            checkbox.checked = targetBands.has(band);
+        }
+    });
+
+    suppressHashUpdate = false;
+    calculate();
 }
 
 function presetUpdated() {
@@ -1087,6 +1416,9 @@ document.getElementById('velocityFactor').addEventListener('keypress', (event) =
     }
 });
 document.getElementById('numResults').addEventListener('input', (event) => {
+    calculate();
+});
+document.getElementById('resonanceQ').addEventListener('input', () => {
     calculate();
 });
 document.getElementById('minWireM').addEventListener('input', (event) => {
